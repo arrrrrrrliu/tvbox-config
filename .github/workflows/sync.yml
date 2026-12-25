@@ -1,1 +1,92 @@
+# fork 仓库每日自动同步上游（合并 + 备份标签版）
+# 放置位置：你 fork 仓库根目录下的 .github/workflows/sync.yml
+#
+# 本文件已按你的仓库填好，可直接使用：
+#   原仓库（上游）：hebijunge/tvbox-config
+#   你的 fork     ：arrrrrrrliu/tvbox-config
+#   同步分支      ：main（两个仓库的默认分支均已确认为 main）
+# 以后若要换仓库，只改下方 env 里的两个值即可。
+
+name: Sync Fork with Upstream
+
+on:
+  # 每天 UTC 03:00 自动同步，对应北京时间 11:00（cron 用的是 UTC，别直接填本地时间）
+  schedule:
+    - cron: "0 3 * * *"
+  # 支持在 Actions 页面点 "Run workflow" 手动触发，方便第一次测试
+  workflow_dispatch:
+
+# 允许工作流向本仓库推送提交和标签
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: hebijunge/tvbox-config   # 原仓库（上游）
+  TARGET_BRANCH: main                     # 你 fork 的默认分支
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      # 拉取自己仓库的完整历史（fetch-depth: 0 才能做真正的合并）
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+          fetch-depth: 0
+
+      - name: Configure git identity
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      # 添加上游远程并抓取（已存在则忽略报错）
+      - name: Add and fetch upstream
+        run: |
+          git remote add upstream "https://github.com/${{ env.UPSTREAM_REPO }}.git" || true
+          git fetch upstream
+
+      # 先看上游有没有新提交，没有就直接跳过，避免每天空打一堆备份标签
+      - name: Check for upstream updates
+        id: check
+        run: |
+          COUNT=$(git rev-list --count "HEAD..upstream/${{ env.TARGET_BRANCH }}")
+          echo "new=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "上游新增提交数：$COUNT"
+
+      # 同步前先打备份标签并推送，出问题可随时回滚
+      - name: Create backup tag
+        if: steps.check.outputs.new != '0'
+        run: |
+          TAG="backup-$(date -u +'%Y%m%d-%H%M%S')"
+          git tag "$TAG"
+          git push origin "$TAG"
+          echo "已创建备份标签：$TAG"
+
+      # 用 merge 把上游合进来；有冲突则中止，绝不用 force
+      - name: Merge upstream (no force)
+        id: merge
+        if: steps.check.outputs.new != '0'
+        run: |
+          if git merge "upstream/${{ env.TARGET_BRANCH }}" --no-edit; then
+            echo "ok=true"  >> "$GITHUB_OUTPUT"
+            echo "合并成功，准备推送"
+          else
+            git merge --abort
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "存在冲突，已中止合并，未做任何强推"
+          fi
+
+      # 只有合并成功才推送；上游清空时这里合入的是删除记录，不会抹掉你独有的历史
+      - name: Push merged result
+        if: steps.merge.outputs.ok == 'true'
+        run: |
+          git push origin "HEAD:${{ env.TARGET_BRANCH }}"
+
+      # 有冲突时让本次任务失败并报警，提醒你手动处理
+      - name: Report conflict
+        if: steps.merge.outputs.ok == 'false'
+        run: |
+          echo "::error::与上游合并存在冲突，请手动处理后再运行"
+          exit 1
 
